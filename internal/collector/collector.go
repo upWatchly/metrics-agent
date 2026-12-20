@@ -2,13 +2,13 @@ package collector
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
 	"io"
-	"net"
+
 	"net/http"
 	"runtime"
-	"sort"
+
 	"strings"
 	"sync"
 	"time"
@@ -19,16 +19,13 @@ import (
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
 	gnet "github.com/shirou/gopsutil/v4/net"
-	"github.com/shirou/gopsutil/v4/process"
+
 	log "github.com/sirupsen/logrus"
 
 	"github.com/upwatchly/metrics-agent/internal/client"
 )
 
-const (
-	maxProcesses = 50
-	diskTimeout  = 2 * time.Second
-)
+const diskTimeout = 2 * time.Second
 
 // Collector gathers system metrics.
 type Collector struct {
@@ -47,18 +44,6 @@ type Collector struct {
 	kernelVersion string
 	cpuCores      int
 
-	// Cached slow data (updated in background)
-	cachedDisks      []client.DiskReport
-	cachedContainers []client.DockerContainer
-	cacheMu          sync.RWMutex
-
-	// Slow collector guard
-	slowMu      sync.Mutex
-	slowRunning bool
-
-	// Reusable Docker HTTP client
-	dockerClient *http.Client
-
 	// Disk-probe guards. On Windows disk.Usage ends in a blocking syscall
 	// (GetDiskFreeSpaceExW) that ignores our timeout, so a wedged drive keeps
 	// its goroutine (and a pinned OS thread) alive until the OS returns. Cap
@@ -74,14 +59,6 @@ type Collector struct {
 // New creates a new Collector, detects public IPs and takes initial network baseline.
 func New() *Collector {
 	c := &Collector{
-		dockerClient: &http.Client{
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return net.DialTimeout("unix", dockerSocket, 3*time.Second)
-				},
-			},
-			Timeout: 10 * time.Second,
-		},
 		diskInflight: make(map[string]bool),
 		lastDisk:     make(map[string]client.DiskReport),
 	}
@@ -155,8 +132,7 @@ func (c *Collector) snapshotNetwork() {
 }
 
 // Collect gathers all system metrics into a MetricsReport.
-// If liveMode is true, also collects processes and docker containers.
-func (c *Collector) Collect(ctx context.Context, liveMode bool) (*client.MetricsReport, error) {
+func (c *Collector) Collect(ctx context.Context) (*client.MetricsReport, error) {
 	report := &client.MetricsReport{
 		Hostname:      c.hostname,
 		PublicIPv4:    c.ipv4,
@@ -172,13 +148,6 @@ func (c *Collector) Collect(ctx context.Context, liveMode bool) (*client.Metrics
 		report.Uptime = info.Uptime
 	}
 
-	if liveMode {
-		return c.collectLive(ctx, report)
-	}
-	return c.collectNormal(ctx, report)
-}
-
-func (c *Collector) collectNormal(ctx context.Context, report *client.MetricsReport) (*client.MetricsReport, error) {
 	// CPU usage with user/system breakdown (1-second sample).
 	total, user, system, err := sampleCPU(ctx, time.Second)
 	if err != nil {
@@ -204,155 +173,10 @@ func (c *Collector) collectNormal(ctx context.Context, report *client.MetricsRep
 		return nil, fmt.Errorf("disks: %w", err)
 	}
 
-	// Docker containers
-	report.DockerContainers = c.collectDockerContainers(ctx)
-
 	// Network
 	c.collectNetwork(report)
 
 	// Load average
-	c.collectLoad(ctx, report)
-
-	return report, nil
-}
-
-// StartSlowCollector runs a background loop that refreshes disks and docker data.
-// Call this when entering live mode. Safe to call multiple times — only one instance runs.
-func (c *Collector) StartSlowCollector(ctx context.Context) {
-	c.slowMu.Lock()
-	if c.slowRunning {
-		c.slowMu.Unlock()
-		return
-	}
-	c.slowRunning = true
-	c.slowMu.Unlock()
-
-	go func() {
-		defer func() {
-			c.slowMu.Lock()
-			c.slowRunning = false
-			c.slowMu.Unlock()
-		}()
-
-		// Initial collection inside goroutine to avoid blocking the caller
-		c.refreshSlowData(ctx)
-
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				c.refreshSlowData(ctx)
-			}
-		}
-	}()
-}
-
-func (c *Collector) refreshSlowData(ctx context.Context) {
-	var wg sync.WaitGroup
-	var disks []client.DiskReport
-	var containers []client.DockerContainer
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		d, err := c.collectDisks(ctx)
-		if err != nil {
-			log.WithError(err).Debug("slow collector: failed to collect disks")
-		} else {
-			disks = d
-		}
-	}()
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		containers = c.collectDockerContainers(ctx)
-	}()
-
-	wg.Wait()
-
-	// Only update cache with non-nil data to preserve previous values on transient errors
-	c.cacheMu.Lock()
-	if disks != nil {
-		c.cachedDisks = disks
-	}
-	if containers != nil {
-		c.cachedContainers = containers
-	}
-	c.cacheMu.Unlock()
-}
-
-func (c *Collector) collectLive(ctx context.Context, report *client.MetricsReport) (*client.MetricsReport, error) {
-	var wg sync.WaitGroup
-	var cpuPct, cpuUserPct, cpuSystemPct float64
-	var vmem *mem.VirtualMemoryStat
-	var procs []client.Process
-	var cpuErr, memErr error
-
-	// CPU — 500ms sample with breakdown
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		total, user, system, err := sampleCPU(ctx, 500*time.Millisecond)
-		if err != nil {
-			cpuErr = err
-			return
-		}
-		cpuPct = total
-		cpuUserPct = user
-		cpuSystemPct = system
-	}()
-
-	// Memory
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		var err error
-		vmem, err = mem.VirtualMemoryWithContext(ctx)
-		if err != nil {
-			memErr = err
-		}
-	}()
-
-	// Processes
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		procs = c.collectProcesses(ctx)
-	}()
-
-	wg.Wait()
-
-	if cpuErr != nil {
-		return nil, fmt.Errorf("cpu percent: %w", cpuErr)
-	}
-	if memErr != nil {
-		return nil, fmt.Errorf("memory: %w", memErr)
-	}
-
-	report.CPU = round2(cpuPct)
-	report.CPUUser = round2(cpuUserPct)
-	report.CPUSystem = round2(cpuSystemPct)
-	report.Memory = client.Memory{
-		UsedBytes:  vmem.Used,
-		TotalBytes: vmem.Total,
-	}
-
-	// Use cached slow data
-	c.cacheMu.RLock()
-	report.Disks = c.cachedDisks
-	report.DockerContainers = c.cachedContainers
-	c.cacheMu.RUnlock()
-
-	report.Processes = procs
-
-	// Network
-	c.collectNetwork(report)
-
-	// Load
 	c.collectLoad(ctx, report)
 
 	return report, nil
@@ -575,237 +399,6 @@ func (c *Collector) usageWithHardTimeout(ctx context.Context, mountpoint string)
 	case <-time.After(diskTimeout):
 		return nil, fmt.Errorf("disk usage for %s timed out after %s", mountpoint, diskTimeout)
 	}
-}
-
-func (c *Collector) collectProcesses(ctx context.Context) []client.Process {
-	procs, err := process.ProcessesWithContext(ctx)
-	if err != nil {
-		log.WithError(err).Warn("failed to list processes")
-		return nil
-	}
-
-	// First pass: get only Name and lightweight CPU/Memory percent
-	type procInfo struct {
-		proc   *process.Process
-		cpuPct float64
-		memPct float32
-		name   string
-	}
-
-	candidates := make([]procInfo, 0, len(procs))
-	for _, p := range procs {
-		name, _ := p.NameWithContext(ctx)
-		cpuPct, _ := p.CPUPercentWithContext(ctx)
-		memPct, _ := p.MemoryPercentWithContext(ctx)
-
-		if cpuPct < 0.1 && memPct < 0.1 {
-			continue
-		}
-
-		candidates = append(candidates, procInfo{
-			proc:   p,
-			cpuPct: cpuPct,
-			memPct: memPct,
-			name:   name,
-		})
-	}
-
-	// Sort by CPU+Memory descending, take top N
-	sort.Slice(candidates, func(i, j int) bool {
-		scoreI := candidates[i].cpuPct + float64(candidates[i].memPct)
-		scoreJ := candidates[j].cpuPct + float64(candidates[j].memPct)
-		return scoreI > scoreJ
-	})
-	if len(candidates) > maxProcesses {
-		candidates = candidates[:maxProcesses]
-	}
-
-	// Second pass: get detailed info only for top processes
-	result := make([]client.Process, 0, len(candidates))
-	for _, cand := range candidates {
-		memInfo, _ := cand.proc.MemoryInfoWithContext(ctx)
-		user, _ := cand.proc.UsernameWithContext(ctx)
-		cmdline, _ := cand.proc.CmdlineWithContext(ctx)
-
-		var memBytes uint64
-		if memInfo != nil {
-			memBytes = memInfo.RSS
-		}
-
-		result = append(result, client.Process{
-			PID:           cand.proc.Pid,
-			Name:          cand.name,
-			CPUPercent:    round2(cand.cpuPct),
-			MemoryPercent: round2(float64(cand.memPct)),
-			MemoryBytes:   memBytes,
-			User:          user,
-			Command:       cmdline,
-		})
-	}
-	return result
-}
-
-const dockerSocket = "/var/run/docker.sock"
-
-// dockerAPIContainer matches the JSON from /containers/json
-type dockerAPIContainer struct {
-	ID     string          `json:"Id"`
-	Names  []string        `json:"Names"`
-	Image  string          `json:"Image"`
-	Status string          `json:"Status"`
-	State  string          `json:"State"`
-	Ports  []dockerAPIPort `json:"Ports"`
-}
-
-type dockerAPIPort struct {
-	IP          string `json:"IP"`
-	PrivatePort uint16 `json:"PrivatePort"`
-	PublicPort  uint16 `json:"PublicPort"`
-	Type        string `json:"Type"`
-}
-
-// dockerAPIStats matches the subset of /containers/{id}/stats we need
-type dockerAPIStats struct {
-	CPUStats    dockerCPUStats    `json:"cpu_stats"`
-	PreCPUStats dockerCPUStats    `json:"precpu_stats"`
-	MemoryStats dockerMemoryStats `json:"memory_stats"`
-}
-
-type dockerCPUStats struct {
-	CPUUsage struct {
-		TotalUsage uint64 `json:"total_usage"`
-	} `json:"cpu_usage"`
-	SystemCPUUsage uint64 `json:"system_cpu_usage"`
-	OnlineCPUs     int    `json:"online_cpus"`
-}
-
-type dockerMemoryStats struct {
-	Usage uint64 `json:"usage"`
-	Limit uint64 `json:"limit"`
-}
-
-func (c *Collector) collectDockerContainers(ctx context.Context) []client.DockerContainer {
-	// List all containers
-	listReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/containers/json?all=true", nil)
-	if err != nil {
-		return nil
-	}
-	listResp, err := c.dockerClient.Do(listReq)
-	if err != nil {
-		log.WithError(err).Debug("docker: failed to list containers")
-		return nil
-	}
-	defer listResp.Body.Close()
-
-	var apiContainers []dockerAPIContainer
-	if err := json.NewDecoder(io.LimitReader(listResp.Body, 4<<20)).Decode(&apiContainers); err != nil {
-		log.WithError(err).Debug("docker: failed to decode container list")
-		return nil
-	}
-
-	if len(apiContainers) == 0 {
-		return nil
-	}
-
-	// Collect stats for running containers in parallel
-	type statsResult struct {
-		id  string
-		cpu float64
-		mem uint64
-		lim uint64
-	}
-	statsCh := make(chan statsResult, len(apiContainers))
-	var wg sync.WaitGroup
-
-	for _, ac := range apiContainers {
-		if ac.State != "running" {
-			continue
-		}
-		wg.Add(1)
-		go func(id string) {
-			defer wg.Done()
-			statsReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
-				fmt.Sprintf("http://localhost/containers/%s/stats?stream=false", id), nil)
-			if err != nil {
-				return
-			}
-			resp, err := c.dockerClient.Do(statsReq)
-			if err != nil {
-				return
-			}
-			defer resp.Body.Close()
-
-			var s dockerAPIStats
-			if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&s); err != nil {
-				return
-			}
-
-			cpuPct := calcDockerCPUPercent(s)
-			statsCh <- statsResult{
-				id:  id,
-				cpu: cpuPct,
-				mem: s.MemoryStats.Usage,
-				lim: s.MemoryStats.Limit,
-			}
-		}(ac.ID)
-	}
-	wg.Wait()
-	close(statsCh)
-
-	statsMap := make(map[string]statsResult)
-	for sr := range statsCh {
-		statsMap[sr.id] = sr
-	}
-
-	// Build result
-	containers := make([]client.DockerContainer, 0, len(apiContainers))
-	for _, ac := range apiContainers {
-		shortID := ac.ID
-		if len(shortID) > 12 {
-			shortID = shortID[:12]
-		}
-
-		name := ""
-		if len(ac.Names) > 0 {
-			name = strings.TrimPrefix(ac.Names[0], "/")
-		}
-
-		var ports []string
-		for _, p := range ac.Ports {
-			if p.PublicPort > 0 {
-				ports = append(ports, fmt.Sprintf("%s:%d->%d/%s", p.IP, p.PublicPort, p.PrivatePort, p.Type))
-			} else {
-				ports = append(ports, fmt.Sprintf("%d/%s", p.PrivatePort, p.Type))
-			}
-		}
-
-		sr := statsMap[ac.ID]
-		containers = append(containers, client.DockerContainer{
-			ID:          shortID,
-			Name:        name,
-			Image:       ac.Image,
-			Status:      ac.Status,
-			State:       ac.State,
-			CPUPercent:  round2(sr.cpu),
-			MemoryUsage: sr.mem,
-			MemoryLimit: sr.lim,
-			Ports:       ports,
-		})
-	}
-	return containers
-}
-
-func calcDockerCPUPercent(s dockerAPIStats) float64 {
-	cpuDelta := float64(s.CPUStats.CPUUsage.TotalUsage - s.PreCPUStats.CPUUsage.TotalUsage)
-	sysDelta := float64(s.CPUStats.SystemCPUUsage - s.PreCPUStats.SystemCPUUsage)
-	if sysDelta <= 0 || cpuDelta < 0 {
-		return 0
-	}
-	cpus := s.CPUStats.OnlineCPUs
-	if cpus == 0 {
-		cpus = 1
-	}
-	return (cpuDelta / sysDelta) * float64(cpus) * 100.0
 }
 
 func round2(v float64) float64 {

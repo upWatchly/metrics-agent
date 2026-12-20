@@ -17,8 +17,6 @@ const (
 
 	minReportInterval = 10 * time.Second
 	maxReportInterval = 3600 * time.Second
-	minLiveInterval   = 1 * time.Second
-	maxLiveInterval   = 60 * time.Second
 )
 
 // Agent orchestrates metric collection and reporting.
@@ -30,18 +28,15 @@ type Agent struct {
 	// Mutable state protected by mu
 	mu             sync.RWMutex
 	reportInterval time.Duration
-	liveMode       bool
 	serverID       string
 	organizationID string
-	slowCancel     context.CancelFunc
 
 	// Latest collected metrics snapshot
 	latestMetrics *client.MetricsReport
 	metricsMu     sync.RWMutex
 
 	// Signal channels
-	wakeCollect chan struct{}
-	firstReady  chan struct{} // closed when first metrics collected
+	firstReady chan struct{} // closed when first metrics collected
 }
 
 // New creates a new Agent. `version` is stamped into every report so the server
@@ -53,15 +48,8 @@ func New(cfg *Config, version string) *Agent {
 
 		collector:      collector.New(),
 		reportInterval: defaultReportInterval * time.Second,
-		wakeCollect:    make(chan struct{}, 1),
 		firstReady:     make(chan struct{}),
 	}
-}
-
-func (a *Agent) getLiveMode() bool {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.liveMode
 }
 
 func (a *Agent) getReportInterval() time.Duration {
@@ -117,7 +105,7 @@ func (a *Agent) collectLoop(ctx context.Context) {
 	firstOnce := sync.Once{}
 
 	for {
-		metrics, err := a.collector.Collect(ctx, a.getLiveMode())
+		metrics, err := a.collector.Collect(ctx)
 		if err != nil {
 			log.WithError(err).Error("failed to collect metrics")
 		} else {
@@ -128,22 +116,11 @@ func (a *Agent) collectLoop(ctx context.Context) {
 		}
 
 		timer := time.NewTimer(a.getReportInterval() / 2)
-		if !a.getLiveMode() {
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-a.wakeCollect:
-				timer.Stop()
-			case <-timer.C:
-			}
-		} else {
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 	}
 }
@@ -164,16 +141,14 @@ func (a *Agent) send(ctx context.Context) {
 	a.mu.RLock()
 	metrics.ServerID = a.serverID
 	metrics.OrganizationID = a.organizationID
-	live := a.liveMode
 	a.mu.RUnlock()
 
 	log.WithFields(log.Fields{
-		"cpu":      metrics.CPU,
-		"mem":      metrics.Memory,
-		"disks":    len(metrics.Disks),
-		"netIn":    metrics.Network.InBytesPerSec,
-		"netOut":   metrics.Network.OutBytesPerSec,
-		"liveMode": live,
+		"cpu":    metrics.CPU,
+		"mem":    metrics.Memory,
+		"disks":  len(metrics.Disks),
+		"netIn":  metrics.Network.InBytesPerSec,
+		"netOut": metrics.Network.OutBytesPerSec,
 	}).Debug("sending metrics")
 
 	config, err := a.client.SendMetrics(ctx, &metrics)
@@ -189,40 +164,13 @@ func (a *Agent) send(ctx context.Context) {
 	a.serverID = config.ServerID
 	a.organizationID = config.OrganizationID
 
-	// Apply live mode
-	if config.LiveMode && config.LiveInterval > 0 {
-		if !a.liveMode {
-			log.WithField("interval", config.LiveInterval).Info("entering live mode")
-			slowCtx, slowCancel := context.WithCancel(ctx)
-			a.slowCancel = slowCancel
-			a.collector.StartSlowCollector(slowCtx)
-			select {
-			case a.wakeCollect <- struct{}{}:
-			default:
-			}
-		}
-		a.liveMode = true
+	if config.ReportInterval > 0 {
 		a.reportInterval = clampDuration(
-			time.Duration(config.LiveInterval)*time.Second,
-			minLiveInterval, maxLiveInterval,
+			time.Duration(config.ReportInterval)*time.Second,
+			minReportInterval, maxReportInterval,
 		)
 	} else {
-		if a.liveMode {
-			log.Info("exiting live mode")
-			if a.slowCancel != nil {
-				a.slowCancel()
-				a.slowCancel = nil
-			}
-		}
-		a.liveMode = false
-		if config.ReportInterval > 0 {
-			a.reportInterval = clampDuration(
-				time.Duration(config.ReportInterval)*time.Second,
-				minReportInterval, maxReportInterval,
-			)
-		} else {
-			a.reportInterval = defaultReportInterval * time.Second
-		}
+		a.reportInterval = defaultReportInterval * time.Second
 	}
 
 	log.Debug("metrics reported successfully")

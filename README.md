@@ -20,8 +20,6 @@ Every report includes:
 | **Disk** | Used / total per mounted filesystem (fixed drives + volumes) |
 | **Network** | In/out bytes per second (rate, computed between samples) |
 | **Load average** | 1m / 5m / 15m — Linux only (Windows has no load average; reported as 0) |
-| **Processes** | Top 50 by CPU + memory (name, pid, cpu%, mem%, RSS, user, command) |
-| **Docker** | Running containers (name, image, state, ports) — when a Docker socket is reachable |
 | **Host** | Hostname, OS, kernel/version, uptime, public IPv4/IPv6 |
 
 Metrics are read through [`gopsutil`](https://github.com/shirou/gopsutil), which
@@ -45,12 +43,7 @@ Windows) — so no `/host` mounts are needed on Windows.
 1. A background loop continuously samples metrics into an in-memory snapshot.
 2. A report loop POSTs the latest snapshot to `POST {UW_API_ENDPOINT}/v1/servers/report`,
    authenticating with the `X-Server-Token` header (your `UW_API_KEY`).
-3. The API response tells the agent its cadence:
-   - **Normal mode** — reports every `reportInterval` seconds (default 60, clamped 10–3600).
-   - **Live mode** — when someone is watching the server in the dashboard, the
-     API flips the agent into fast reporting (1–60s). A background "slow
-     collector" keeps refreshing the expensive metrics (disk, Docker) every few
-     seconds so live reports stay cheap.
+3. The API sets the report interval in seconds (default 60, minimum 10, maximum 3600).
 4. On the first report the API returns the server + organization identity, which
    the agent caches for subsequent reports.
 
@@ -122,12 +115,6 @@ docker run -d --name upwatchly-agent --restart unless-stopped \
   -v /sys:/host/sys:ro \
   -v /etc:/host/etc:ro \
   ghcr.io/upwatchly/metrics-agent:latest
-```
-
-To also report Docker containers, mount the Docker socket:
-
-```bash
-  -v /var/run/docker.sock:/var/run/docker.sock:ro
 ```
 
 ### Windows (native service)
