@@ -1,3 +1,10 @@
+# [1.5.0](https://github.com/upWatchly/metrics-agent/compare/v1.4.0...v1.5.0) (2026-12-20)
+
+
+### Features
+
+* remove Live Metrics collection and reporting ([659d803](https://github.com/upWatchly/metrics-agent/commit/659d803ae52a9a70fc891e36c5ab69c16a5ce037))
+
 # [1.4.0](https://github.com/upWatchly/metrics-agent/compare/v1.3.0...v1.4.0) (2026-07-14)
 
 
