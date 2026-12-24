@@ -1,3 +1,15 @@
+# [1.6.0](https://github.com/upWatchly/metrics-agent/compare/v1.5.0...v1.6.0) (2026-12-24)
+
+
+### Features
+
+* report inodes of every disk
+
+
+### Bug Fixes
+
+* install the newest release on Linux instead of an old build, and keep the running agent until the download is complete
+
 # [1.5.0](https://github.com/upWatchly/metrics-agent/compare/v1.4.0...v1.5.0) (2026-12-20)
 
 
