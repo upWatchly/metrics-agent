@@ -41,42 +41,25 @@ case "$ARCH" in
     ;;
 esac
 
-# --- Get latest release URL ---
-echo "Detecting latest release..."
-DOWNLOAD_URL=$(curl -sS "https://api.github.com/repos/${REPO}/releases/tags/latest" \
-  | grep "browser_download_url.*linux-${ARCH}" \
-  | cut -d '"' -f 4)
-
-# Fallback to latest stable release
-if [ -z "$DOWNLOAD_URL" ]; then
-  DOWNLOAD_URL=$(curl -sS "https://api.github.com/repos/${REPO}/releases/latest" \
-    | grep "browser_download_url.*linux-${ARCH}" \
-    | cut -d '"' -f 4)
-fi
-
-if [ -z "$DOWNLOAD_URL" ]; then
-  echo "Error: could not find binary for linux-${ARCH}" >&2
+# --- Download the newest release ---
+# The tag called "latest" is an old build from before versions; this address follows real releases.
+DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/upwatchly-agent-linux-${ARCH}"
+echo "Downloading ${BINARY_NAME} for linux/${ARCH}..."
+# Beside the old binary, which keeps working until the new one is complete.
+NEW_BINARY=$(mktemp "${INSTALL_DIR}/.${BINARY_NAME}.XXXXXX")
+trap 'rm -f "$NEW_BINARY"' EXIT
+if ! curl -fsSL "$DOWNLOAD_URL" -o "$NEW_BINARY" || [ ! -s "$NEW_BINARY" ]; then
+  echo "Error: could not download the binary for linux-${ARCH}" >&2
   exit 1
 fi
+chmod 755 "$NEW_BINARY"
 
-# --- Stop service before replacing binary ---
+# --- Replace the binary ---
 if [ "$IS_UPDATE" = true ]; then
   echo "Stopping agent..."
   systemctl stop ${SERVICE_NAME}
 fi
-
-# --- Download and install binary ---
-echo "Downloading ${BINARY_NAME} for linux/${ARCH}..."
-rm -f "${INSTALL_DIR}/${BINARY_NAME}"
-curl -sSL "$DOWNLOAD_URL" -o "${INSTALL_DIR}/${BINARY_NAME}"
-
-# Verify download succeeded
-if [ ! -s "${INSTALL_DIR}/${BINARY_NAME}" ]; then
-  echo "Error: downloaded binary is empty or missing" >&2
-  exit 1
-fi
-
-chmod +x "${INSTALL_DIR}/${BINARY_NAME}"
+mv -f "$NEW_BINARY" "${INSTALL_DIR}/${BINARY_NAME}"
 echo "Installed to ${INSTALL_DIR}/${BINARY_NAME}"
 
 # --- Create or update systemd service ---
