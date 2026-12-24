@@ -30,6 +30,9 @@ type DiskReport struct {
 	MountPoint string `json:"mountPoint"`
 	UsedBytes  uint64 `json:"usedBytes"`
 	TotalBytes uint64 `json:"totalBytes"`
+	// Absent where the filesystem has no fixed number of inodes (NTFS, btrfs, FAT).
+	InodesUsed  *uint64 `json:"inodesUsed,omitempty"`
+	InodesTotal *uint64 `json:"inodesTotal,omitempty"`
 }
 
 type Network struct {

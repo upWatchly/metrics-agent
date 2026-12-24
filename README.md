@@ -17,7 +17,7 @@ Every report includes:
 |-------|---------|
 | **CPU** | Overall usage with user/system breakdown, core count |
 | **Memory** | Used / total (virtual memory) |
-| **Disk** | Used / total per mounted filesystem (fixed drives + volumes) |
+| **Disk** | Used / total space and inodes per mounted filesystem (fixed drives + volumes) |
 | **Network** | In/out bytes per second (rate, computed between samples) |
 | **Load average** | 1m / 5m / 15m — Linux only (Windows has no load average; reported as 0) |
 | **Host** | Hostname, OS, kernel/version, uptime, public IPv4/IPv6 |

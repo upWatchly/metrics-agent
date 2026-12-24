@@ -276,6 +276,7 @@ func (c *Collector) collectDisks(ctx context.Context) ([]client.DiskReport, erro
 			UsedBytes:  usage.Used,
 			TotalBytes: usage.Total,
 		}
+		rep.InodesUsed, rep.InodesTotal = inodes(usage)
 		c.storeDiskReport(mp, rep)
 		disks = append(disks, rep)
 	}
@@ -291,6 +292,20 @@ func (c *Collector) collectDisks(ctx context.Context) ([]client.DiskReport, erro
 
 	c.storeLastDiskList(disks)
 	return disks, nil
+}
+
+// maxExactInteger is the largest integer a JSON reader in JavaScript keeps exact.
+const maxExactInteger = 1 << 53
+
+// inodes returns how many files a filesystem holds and may hold, or nothing when
+// it has no such limit or its answer makes no sense. A disk with free space still
+// refuses new files once its inodes run out.
+func inodes(usage *disk.UsageStat) (used, total *uint64) {
+	if usage.InodesTotal == 0 || usage.InodesTotal > maxExactInteger || usage.InodesFree > usage.InodesTotal {
+		return nil, nil
+	}
+	u, t := usage.InodesTotal-usage.InodesFree, usage.InodesTotal
+	return &u, &t
 }
 
 func (c *Collector) lastDiskReport(mp string) (client.DiskReport, bool) {
