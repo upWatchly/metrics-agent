@@ -188,3 +188,7 @@ CI (`.github/workflows/ci.yml`) uses
 
 The build version is stamped into the binary (`-ldflags -X main.version`) and
 included in every metrics report.
+
+## License
+
+The metrics agent is licensed under the [MIT License](LICENSE).
